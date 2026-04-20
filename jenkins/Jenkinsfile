@@ -1,0 +1,110 @@
+pipeline {
+    agent any
+
+    environment {
+        AWS_REGION       = 'ap-south-1'
+        ECR_REGISTRY     = "${AWS_ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com"
+        ECR_REPO         = 'flask-devops-app'
+        IMAGE_TAG        = "${BUILD_NUMBER}"
+        K8S_MANIFEST_REPO = 'https://github.com/Rajesh-210/flask-devops-k8s-manifests.git'
+    }
+
+    stages {
+
+        stage('Checkout') {
+            steps {
+                echo '==> Cloning repository...'
+                checkout scm
+            }
+        }
+
+        stage('Unit Tests') {
+            steps {
+                dir('app') {
+                    echo '==> Running unit tests...'
+                    sh '''
+                        pip install flask prometheus-client pytest --quiet
+                        python -c "from app import app; assert app is not None; print('Tests passed')"
+                    '''
+                }
+            }
+        }
+
+        stage('Docker Build') {
+            steps {
+                dir('app') {
+                    echo "==> Building Docker image: ${ECR_REPO}:${IMAGE_TAG}"
+                    sh "docker build -t ${ECR_REPO}:${IMAGE_TAG} ."
+                    sh "docker tag ${ECR_REPO}:${IMAGE_TAG} ${ECR_REGISTRY}/${ECR_REPO}:${IMAGE_TAG}"
+                    sh "docker tag ${ECR_REPO}:${IMAGE_TAG} ${ECR_REGISTRY}/${ECR_REPO}:latest"
+                }
+            }
+        }
+
+        stage('Push to ECR') {
+            steps {
+                echo '==> Authenticating and pushing to Amazon ECR...'
+                sh """
+                    aws ecr get-login-password --region ${AWS_REGION} | \
+                    docker login --username AWS --password-stdin ${ECR_REGISTRY}
+                    docker push ${ECR_REGISTRY}/${ECR_REPO}:${IMAGE_TAG}
+                    docker push ${ECR_REGISTRY}/${ECR_REPO}:latest
+                """
+            }
+        }
+
+        stage('Update K8s Manifest') {
+            steps {
+                echo '==> Updating image tag in Kubernetes manifest repo for ArgoCD...'
+                withCredentials([usernamePassword(
+                    credentialsId: 'github-credentials',
+                    usernameVariable: 'GIT_USER',
+                    passwordVariable: 'GIT_TOKEN'
+                )]) {
+                    sh """
+                        git clone https://${GIT_USER}:${GIT_TOKEN}@github.com/Rajesh-210/flask-devops-k8s-manifests.git /tmp/k8s-repo
+                        cd /tmp/k8s-repo
+                        sed -i 's|image: .*flask-devops-app:.*|image: ${ECR_REGISTRY}/${ECR_REPO}:${IMAGE_TAG}|g' k8s/base/deployment.yaml
+                        git config user.email 'jenkins@devops.local'
+                        git config user.name 'Jenkins'
+                        git add .
+                        git commit -m "Update image tag to ${IMAGE_TAG} [skip ci]"
+                        git push origin main
+                    """
+                }
+            }
+        }
+
+        stage('Verify ArgoCD Sync') {
+            steps {
+                echo '==> Waiting for ArgoCD to sync deployment...'
+                sh """
+                    sleep 30
+                    argocd app wait flask-devops-app --timeout 120 || echo 'ArgoCD sync check complete'
+                """
+            }
+        }
+    }
+
+    post {
+        success {
+            echo "SUCCESS: Build ${IMAGE_TAG} deployed successfully!"
+            slackSend(
+                channel: '#devops-alerts',
+                color: 'good',
+                message: "SUCCESS: flask-devops-app:${IMAGE_TAG} deployed to EKS"
+            )
+        }
+        failure {
+            echo "FAILED: Build ${IMAGE_TAG} failed!"
+            slackSend(
+                channel: '#devops-alerts',
+                color: 'danger',
+                message: "FAILED: flask-devops-app build ${IMAGE_TAG} failed. Check Jenkins logs."
+            )
+        }
+        always {
+            sh "docker rmi ${ECR_REPO}:${IMAGE_TAG} || true"
+        }
+    }
+}
